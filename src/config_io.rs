@@ -68,6 +68,8 @@ struct SimulationConfig {
     trail_overwrite: f32,
     #[serde(default)]
     corpse_food: f32,
+    #[serde(default)]
+    chicago_mode: bool,
 }
 
 fn default_food_num_clumps() -> u32 {
@@ -212,6 +214,7 @@ fn build_config(title: &str, notes: &str, ui: &UiState, timestamp: u64) -> Confi
             trail_toxicity: ui.trail_toxicity,
             trail_overwrite: ui.trail_overwrite,
             corpse_food: ui.corpse_food,
+            chicago_mode: ui.chicago_mode,
         },
     }
 }
@@ -222,6 +225,7 @@ fn spawn_mode_to_string(mode: SpawnMode) -> &'static str {
         SpawnMode::RandomFill => "random_fill",
         SpawnMode::InwardCircle => "inward_circle",
         SpawnMode::Territories => "territories",
+        SpawnMode::ChicagoHub => "chicago_hub",
     }
 }
 
@@ -238,6 +242,7 @@ fn string_to_spawn_mode(s: &str) -> Result<SpawnMode, String> {
         "random_fill" => Ok(SpawnMode::RandomFill),
         "inward_circle" => Ok(SpawnMode::InwardCircle),
         "territories" => Ok(SpawnMode::Territories),
+        "chicago_hub" => Ok(SpawnMode::ChicagoHub),
         other => Err(format!("Unknown spawn mode: '{other}'")),
     }
 }
@@ -307,6 +312,7 @@ pub fn load_ui_state_from_xml(path: &Path) -> Result<UiState, String> {
     ui.trail_toxicity = sim.trail_toxicity;
     ui.trail_overwrite = sim.trail_overwrite;
     ui.corpse_food = sim.corpse_food;
+    ui.chicago_mode = sim.chicago_mode;
 
     for (i, sc) in sim.species_list.iter().enumerate().take(4) {
         ui.species[i] = SpeciesUi {

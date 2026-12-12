@@ -1,6 +1,8 @@
+mod chicago;
 mod config_io;
 mod food;
 mod gpu;
+mod hydraulic;
 mod simulation;
 mod ui;
 
@@ -14,6 +16,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 struct App {
     gpu: Option<gpu::GpuContext>,
     sim: Option<simulation::Simulation>,
+    hydraulic: Option<hydraulic::HydraulicSim>,
     egui_ctx: egui::Context,
     egui_winit: Option<egui_winit::State>,
     egui_renderer: Option<egui_wgpu::Renderer>,
@@ -28,6 +31,7 @@ impl App {
         Self {
             gpu: None,
             sim: None,
+            hydraulic: None,
             egui_ctx: egui::Context::default(),
             egui_winit: None,
             egui_renderer: None,
@@ -39,8 +43,9 @@ impl App {
     }
 }
 
-/// Generate the food map at the sim's size and upload it (classic mode only).
-fn upload_classic_food_map(
+/// Generate the static food (and optional Lake Michigan barrier) map at the sim's size
+/// and upload it (classic and Chicago Rail modes).
+fn upload_static_food_map(
     sim: &simulation::Simulation,
     queue: &wgpu::Queue,
     ui_state: &ui::UiState,
@@ -48,13 +53,22 @@ fn upload_classic_food_map(
     if ui_state.competing_mode {
         return;
     }
-    let food_data = food::generate_food_map(
-        sim.width,
-        sim.height,
-        ui_state.food_num_clumps,
-        ui_state.food_clump_radius,
-        ui_state.food_seed,
-    );
+    let food_data = if ui_state.chicago_mode {
+        chicago::generate_chicago_map(
+            sim.width,
+            sim.height,
+            ui_state.chicago_scale,
+            ui_state.food_clump_radius,
+        )
+    } else {
+        food::generate_food_map(
+            sim.width,
+            sim.height,
+            ui_state.food_num_clumps,
+            ui_state.food_clump_radius,
+            ui_state.food_seed,
+        )
+    };
     sim.upload_food_map(queue, &food_data);
 }
 
@@ -84,7 +98,15 @@ impl ApplicationHandler for App {
             sim_height,
             &self.ui_state,
         );
-        upload_classic_food_map(&sim, &gpu.queue, &self.ui_state);
+        upload_static_food_map(&sim, &gpu.queue, &self.ui_state);
+
+        let hydraulic = hydraulic::HydraulicSim::new(
+            &gpu.device,
+            gpu.surface_format(),
+            sim_width,
+            sim_height,
+            self.ui_state.chicago_scale,
+        );
 
         let egui_winit = egui_winit::State::new(
             self.egui_ctx.clone(),
@@ -105,6 +127,7 @@ impl ApplicationHandler for App {
         self.egui_winit = Some(egui_winit);
         self.egui_renderer = Some(egui_renderer);
         self.sim = Some(sim);
+        self.hydraulic = Some(hydraulic);
         self.gpu = Some(gpu);
     }
 
@@ -151,8 +174,15 @@ impl ApplicationHandler for App {
                         &self.ui_state,
                     );
                     // Re-upload food map at new dimensions
-                    upload_classic_food_map(&new_sim, &gpu.queue, &self.ui_state);
+                    upload_static_food_map(&new_sim, &gpu.queue, &self.ui_state);
                     self.sim = Some(new_sim);
+                    self.hydraulic = Some(hydraulic::HydraulicSim::new(
+                        &gpu.device,
+                        gpu.surface_format(),
+                        new_size.width,
+                        new_size.height,
+                        self.ui_state.chicago_scale,
+                    ));
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -175,13 +205,16 @@ impl ApplicationHandler for App {
                     self.ui_state.population_history.clear();
                     sim.reset(&gpu.device, &gpu.queue, &self.ui_state);
                     // Re-upload food map after reset
-                    upload_classic_food_map(sim, &gpu.queue, &self.ui_state);
+                    upload_static_food_map(sim, &gpu.queue, &self.ui_state);
+                    if let Some(hyd) = self.hydraulic.as_mut() {
+                        hyd.reset(&gpu.queue, self.ui_state.chicago_scale);
+                    }
                 }
 
                 // Handle food regeneration
                 if self.ui_state.food_regen_requested {
                     self.ui_state.food_regen_requested = false;
-                    upload_classic_food_map(sim, &gpu.queue, &self.ui_state);
+                    upload_static_food_map(sim, &gpu.queue, &self.ui_state);
                 }
 
                 // Update params from UI. Cap the frame time at 50 ms so the first
@@ -229,18 +262,6 @@ impl ApplicationHandler for App {
                             label: Some("frame_encoder"),
                         });
 
-                // Simulation steps
-                if !self.ui_state.paused {
-                    for _ in 0..self.ui_state.steps_per_frame {
-                        sim.step(&mut encoder);
-                    }
-                }
-
-                // Population readback (competing mode)
-                if self.ui_state.competing_mode && !self.ui_state.paused {
-                    sim.copy_population_to_readback(&mut encoder);
-                }
-
                 // Render simulation to screen (offset by panel width)
                 let scale = window.scale_factor() as f32;
                 let panel_px = self.ui_state.panel_width_points * scale;
@@ -253,7 +274,29 @@ impl ApplicationHandler for App {
                     None
                 };
 
-                sim.render(&mut encoder, &view, viewport);
+                if self.ui_state.is_hydraulic() {
+                    if let Some(hyd) = self.hydraulic.as_mut() {
+                        if !self.ui_state.paused {
+                            let hyd_dt = dt.min(0.05) * self.ui_state.steps_per_frame as f32;
+                            hyd.step(&mut encoder, &gpu.queue, &self.ui_state, hyd_dt);
+                        }
+                        hyd.render(&mut encoder, &view, viewport);
+                    }
+                } else {
+                    // Simulation steps
+                    if !self.ui_state.paused {
+                        for _ in 0..self.ui_state.steps_per_frame {
+                            sim.step(&mut encoder);
+                        }
+                    }
+
+                    // Population readback (competing mode)
+                    if self.ui_state.competing_mode && !self.ui_state.paused {
+                        sim.copy_population_to_readback(&mut encoder);
+                    }
+
+                    sim.render(&mut encoder, &view, viewport);
+                }
 
                 // Render egui on top
                 let screen_descriptor = egui_wgpu::ScreenDescriptor {

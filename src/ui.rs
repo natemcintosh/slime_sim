@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use egui::Context;
 
+use crate::chicago::{self, ChicagoScale, MapProjection};
 use crate::config_io;
 
 /// Categorical palettes — distinct colors, best for telling species apart.
@@ -143,6 +144,16 @@ const POPULATION_SAMPLE_INTERVAL: f32 = 0.25;
 /// Samples kept for the population graph (5 minutes).
 const POPULATION_HISTORY_LEN: usize = 1200;
 
+/// Simulation engine used in Chicago Rail Network mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChicagoEngine {
+    /// Tero et al. (2010) Kirchhoff/Poiseuille fluid solver with shuttle streaming & mass conservation.
+    #[default]
+    Hydraulic,
+    /// Jeff Jones (2010) GPU multi-agent particle chemotaxis.
+    Particles,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpawnMode {
     CentreCircle,
@@ -150,6 +161,8 @@ pub enum SpawnMode {
     InwardCircle,
     /// Each species starts in its own disc, spaced around the centre.
     Territories,
+    /// Tight cluster at the Chicago Loop hub (for Chicago Rail mode).
+    ChicagoHub,
 }
 
 pub struct SpeciesUi {
@@ -210,6 +223,20 @@ pub struct UiState {
     /// Past `population_counts`, oldest first, for the population graph.
     pub population_history: VecDeque<[u32; 4]>,
     pub population_sample_timer: f32,
+    // Chicago Rail Network mode
+    pub chicago_mode: bool,
+    pub chicago_engine: ChicagoEngine,
+    pub chicago_scale: ChicagoScale,
+    pub chicago_show_cta: bool,
+    pub chicago_show_metra: bool,
+    pub chicago_show_stations: bool,
+    pub chicago_show_labels: bool,
+    // Hydraulic Physarum solver parameters (Tero et al. 2010 + shuttle streaming)
+    pub hydraulic_gamma: f32,
+    pub hydraulic_decay: f32,
+    pub hydraulic_pulse_hz: f32,
+    pub hydraulic_flux_gain: f32,
+    pub hydraulic_conserve_mass: bool,
 }
 
 impl Default for UiState {
@@ -295,6 +322,18 @@ impl Default for UiState {
             population_counts: [0; 4],
             population_history: VecDeque::new(),
             population_sample_timer: 0.0,
+            chicago_mode: false,
+            chicago_engine: ChicagoEngine::Hydraulic,
+            chicago_scale: ChicagoScale::Chicagoland,
+            chicago_show_cta: true,
+            chicago_show_metra: true,
+            chicago_show_stations: true,
+            chicago_show_labels: true,
+            hydraulic_gamma: 1.45,
+            hydraulic_decay: 0.35,
+            hydraulic_pulse_hz: 0.55,
+            hydraulic_flux_gain: 3.5,
+            hydraulic_conserve_mass: true,
         }
     }
 }
@@ -316,11 +355,39 @@ impl UiState {
     /// Sets what competing mode needs for species to actually compete. Values that
     /// already work are kept.
     pub(crate) fn apply_competing_defaults(&mut self) {
+        self.chicago_mode = false;
         self.num_species = self.num_species.max(2);
         if self.food_weight <= 0.0 {
             self.food_weight = 0.5;
         }
         self.spawn_mode = SpawnMode::Territories;
+    }
+
+    /// Whether the GPU Hydraulic Physarum solver is currently active.
+    pub fn is_hydraulic(&self) -> bool {
+        self.chicago_mode && self.chicago_engine == ChicagoEngine::Hydraulic
+    }
+
+    /// Sets tuned transport-network defaults for the Chicago Rail Network mode.
+    pub(crate) fn apply_chicago_defaults(&mut self) {
+        self.competing_mode = false;
+        self.chicago_mode = true;
+        self.chicago_engine = ChicagoEngine::Hydraulic;
+        self.num_species = 1;
+        self.species[0].move_speed = 90.0;
+        self.species[0].turn_speed = 2.5;
+        self.species[0].sensor_angle_deg = 28.0;
+        self.species[0].sensor_offset = 18.0;
+        self.species[0].sensor_size = 1;
+        self.species[0].colour = [0.98, 0.90, 0.45];
+        self.trail_weight = 6.0;
+        self.decay_rate = 0.25;
+        self.diffuse_rate = 3.0;
+        self.food_weight = 2.5;
+        self.food_clump_radius = 16.0;
+        self.food_viz_weight = 0.55;
+        self.show_food = true;
+        self.spawn_mode = SpawnMode::ChicagoHub;
     }
 }
 
@@ -438,7 +505,132 @@ pub fn draw_ui(ctx: &Context, state: &mut UiState) {
                 }
                 ui.separator();
 
-                ui.label("Global Settings");
+                ui.label("Simulation Mode");
+                ui.horizontal(|ui| {
+                    let is_classic = !state.competing_mode && !state.chicago_mode;
+                    if ui.selectable_label(is_classic, "Classic").clicked() && !is_classic {
+                        state.competing_mode = false;
+                        state.chicago_mode = false;
+                        if state.spawn_mode == SpawnMode::ChicagoHub {
+                            state.spawn_mode = SpawnMode::CentreCircle;
+                        }
+                        state.reset_requested = true;
+                    }
+                    if ui
+                        .selectable_label(state.competing_mode, "Competing")
+                        .clicked()
+                        && !state.competing_mode
+                    {
+                        state.competing_mode = true;
+                        state.apply_competing_defaults();
+                        state.reset_requested = true;
+                    }
+                    if ui
+                        .selectable_label(state.chicago_mode, "Chicago Rail")
+                        .clicked()
+                        && !state.chicago_mode
+                    {
+                        state.apply_chicago_defaults();
+                        state.reset_requested = true;
+                    }
+                });
+
+                if state.chicago_mode {
+                    ui.separator();
+                    egui::CollapsingHeader::new("Chicago Rail Network")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.label("Physics Engine");
+                            let prev_engine = state.chicago_engine;
+                            ui.radio_value(
+                                &mut state.chicago_engine,
+                                ChicagoEngine::Hydraulic,
+                                "Hydraulic (Tero + Pulse)",
+                            );
+                            ui.radio_value(
+                                &mut state.chicago_engine,
+                                ChicagoEngine::Particles,
+                                "Particles (Jones)",
+                            );
+                            if state.chicago_engine != prev_engine {
+                                state.reset_requested = true;
+                            }
+
+                            ui.add_space(4.0);
+                            ui.label("Map Scale");
+                            let prev_scale = state.chicago_scale;
+                            ui.radio_value(
+                                &mut state.chicago_scale,
+                                ChicagoScale::Chicagoland,
+                                "Chicagoland (L + Metra)",
+                            );
+                            ui.radio_value(
+                                &mut state.chicago_scale,
+                                ChicagoScale::CityZoom,
+                                "City Zoom (CTA L)",
+                            );
+                            if state.chicago_scale != prev_scale {
+                                state.reset_requested = true;
+                            }
+
+                            ui.add_space(4.0);
+                            if state.chicago_engine == ChicagoEngine::Hydraulic {
+                                ui.label("Hydraulic Physarum");
+                                ui.add(
+                                    egui::Slider::new(&mut state.hydraulic_gamma, 0.8..=2.2)
+                                        .text("Pruning (γ)"),
+                                )
+                                .on_hover_text(
+                                    "Low γ keeps redundant fault-tolerant loops; high γ prunes to minimal trunks",
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut state.hydraulic_decay, 0.05..=1.5)
+                                        .text("Tube Decay (α)"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut state.hydraulic_pulse_hz, 0.0..=3.0)
+                                        .text("Shuttle Pulse (Hz)"),
+                                )
+                                .on_hover_text(
+                                    "Speed of bidirectional peristaltic cytoplasm surging back and forth",
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut state.hydraulic_flux_gain, 0.5..=10.0)
+                                        .text("Flow Gain"),
+                                );
+                                ui.checkbox(
+                                    &mut state.hydraulic_conserve_mass,
+                                    "Conserve Protoplasm Mass",
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut state.steps_per_frame, 1..=5)
+                                        .text("Sim Speed"),
+                                );
+                            } else {
+                                let prev_radius = state.food_clump_radius;
+                                ui.add(
+                                    egui::Slider::new(&mut state.food_clump_radius, 5.0..=50.0)
+                                        .text("Station Radius"),
+                                );
+                                if (state.food_clump_radius - prev_radius).abs() > f32::EPSILON {
+                                    state.food_regen_requested = true;
+                                }
+                            }
+
+                            ui.add_space(4.0);
+                            ui.label("Reference Overlay");
+                            ui.checkbox(&mut state.chicago_show_cta, "Show CTA L Lines");
+                            ui.checkbox(&mut state.chicago_show_metra, "Show Metra Lines");
+                            ui.checkbox(&mut state.chicago_show_stations, "Show Station Dots");
+                            ui.checkbox(&mut state.chicago_show_labels, "Show Station Labels");
+                            ui.checkbox(&mut state.show_food, "Show Station Glow");
+                        });
+                }
+
+                if !state.is_hydraulic() {
+                    ui.separator();
+
+                    ui.label("Global Settings");
                 ui.add(egui::Slider::new(&mut state.trail_weight, 0.1..=20.0).text("Trail Weight"));
                 ui.add(egui::Slider::new(&mut state.decay_rate, 0.01..=2.0).text("Decay Rate"));
                 ui.add(egui::Slider::new(&mut state.diffuse_rate, 0.1..=10.0).text("Diffuse Rate"));
@@ -498,6 +690,13 @@ pub fn draw_ui(ctx: &Context, state: &mut UiState) {
                     "Inward Circle",
                 );
                 ui.radio_value(&mut state.spawn_mode, SpawnMode::Territories, "Territories");
+                if state.chicago_mode {
+                    ui.radio_value(
+                        &mut state.spawn_mode,
+                        SpawnMode::ChicagoHub,
+                        "Chicago Loop Hub",
+                    );
+                }
 
                 ui.separator();
                 ui.add(
@@ -511,20 +710,22 @@ pub fn draw_ui(ctx: &Context, state: &mut UiState) {
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Slider::new(&mut state.food_weight, 0.0..=1.0)
+                            egui::Slider::new(&mut state.food_weight, 0.0..=5.0)
                                 .text("Food Weight"),
                         );
-                        ui.add(
-                            egui::Slider::new(&mut state.food_num_clumps, 1..=20)
-                                .text("Num Clumps"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut state.food_clump_radius, 5.0..=100.0)
-                                .text("Clump Radius"),
-                        );
-                        if !state.competing_mode && ui.button("Regenerate Food").clicked() {
-                            state.food_seed = state.food_seed.wrapping_add(1);
-                            state.food_regen_requested = true;
+                        if !state.chicago_mode {
+                            ui.add(
+                                egui::Slider::new(&mut state.food_num_clumps, 1..=20)
+                                    .text("Num Clumps"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut state.food_clump_radius, 5.0..=100.0)
+                                    .text("Clump Radius"),
+                            );
+                            if !state.competing_mode && ui.button("Regenerate Food").clicked() {
+                                state.food_seed = state.food_seed.wrapping_add(1);
+                                state.food_regen_requested = true;
+                            }
                         }
                         ui.checkbox(&mut state.show_food, "Show Food Map");
                         if state.show_food {
@@ -614,6 +815,7 @@ pub fn draw_ui(ctx: &Context, state: &mut UiState) {
                             population_plot(ui, state);
                         }
                     });
+                }
 
                 ui.separator();
                 if ui.button("Reset Simulation").clicked() {
@@ -759,6 +961,129 @@ pub fn draw_ui(ctx: &Context, state: &mut UiState) {
 
     // Report panel width for viewport calculation
     state.panel_width_points = ctx.available_rect().left();
+
+    if state.chicago_mode {
+        draw_chicago_overlay(ctx, state);
+    }
+}
+
+fn draw_rail_lines(
+    painter: &egui::Painter,
+    lines: &[chicago::RailLine],
+    to_screen: impl Fn(f32, f32) -> egui::Pos2,
+    width: f32,
+    alpha: u8,
+) {
+    for line in lines {
+        let pts: Vec<egui::Pos2> = line
+            .points
+            .iter()
+            .map(|&(lat, lon)| to_screen(lat, lon))
+            .collect();
+        let [r, g, b] = line.rgb;
+        painter.add(egui::Shape::line(
+            pts,
+            egui::Stroke::new(width, egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)),
+        ));
+    }
+}
+
+/// Draws the Lake Michigan shoreline contour, optional real CTA L / Metra reference lines,
+/// and station markers/labels aligned to the blitted simulation viewport.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn draw_chicago_overlay(ctx: &Context, state: &UiState) {
+    let viewport = ctx.available_rect();
+    if viewport.width() < 2.0 || viewport.height() < 2.0 {
+        return;
+    }
+
+    let screen = ctx.content_rect();
+    let proj = MapProjection::new(
+        screen.width().round().max(1.0) as u32,
+        screen.height().round().max(1.0) as u32,
+        state.chicago_scale,
+    );
+
+    let to_screen = |lat: f32, lon: f32| -> egui::Pos2 {
+        let (px, py) = proj.project(lat, lon);
+        let nx = px / proj.width;
+        let ny = py / proj.height;
+        egui::pos2(
+            viewport.left() + nx * viewport.width(),
+            viewport.top() + ny * viewport.height(),
+        )
+    };
+
+    let painter = ctx
+        .layer_painter(egui::LayerId::background())
+        .with_clip_rect(viewport);
+
+    // Subtle Lake Michigan shoreline contour
+    let shore_pts: Vec<egui::Pos2> = chicago::LAKE_SHORELINE
+        .iter()
+        .map(|&(lat, lon)| to_screen(lat, lon))
+        .collect();
+    painter.add(egui::Shape::line(
+        shore_pts,
+        egui::Stroke::new(
+            1.5_f32,
+            egui::Color32::from_rgba_unmultiplied(110, 175, 235, 130),
+        ),
+    ));
+
+    if state.chicago_show_metra {
+        draw_rail_lines(&painter, chicago::METRA_LINES, to_screen, 1.4_f32, 110);
+    }
+    if state.chicago_show_cta {
+        draw_rail_lines(&painter, chicago::CTA_LINES, to_screen, 2.0_f32, 150);
+    }
+
+    // Active station dots & labels
+    if state.chicago_show_stations || state.chicago_show_labels {
+        let font = egui::FontId::proportional(11.0);
+        for station in chicago::active_stations(state.chicago_scale) {
+            let pos = to_screen(station.lat, station.lon);
+            if !viewport.contains(pos) {
+                continue;
+            }
+            let is_loop = station.name == "The Loop";
+            if state.chicago_show_stations {
+                let r = if is_loop { 4.5_f32 } else { 2.6_f32 };
+                let fill = if is_loop {
+                    egui::Color32::from_rgb(255, 230, 120)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(245, 245, 245, 210)
+                };
+                painter.circle_filled(pos, r, fill);
+                painter.circle_stroke(
+                    pos,
+                    r,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(15, 20, 30, 220),
+                    ),
+                );
+            }
+            if state.chicago_show_labels && station.show_label {
+                let text_pos = pos + egui::vec2(6.0, -6.0);
+                // Shadow for readability over bright slime trails
+                painter.text(
+                    text_pos + egui::vec2(1.0, 1.0),
+                    egui::Align2::LEFT_CENTER,
+                    station.name,
+                    font.clone(),
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 200),
+                );
+                painter.text(
+                    text_pos,
+                    egui::Align2::LEFT_CENTER,
+                    station.name,
+                    font.clone(),
+                    egui::Color32::from_rgba_unmultiplied(235, 240, 248, 220),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

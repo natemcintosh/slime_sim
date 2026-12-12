@@ -43,14 +43,19 @@ fn sense(agent: Agent, spec: SpeciesSettings, sensor_angle_offset: f32) -> f32 {
             let sample = textureLoad(trail_read, vec2<i32>(sample_x, sample_y), 0);
             sum += dot(sense_weight, sample);
 
-            // Sense food — always positive, bypasses inter-species repulsion
+            // Sense food — always positive, bypasses inter-species repulsion.
+            // Negative values in food_map represent impassable water barriers (e.g., Lake Michigan).
             if (params.competing_mode != 0u) {
                 let food_idx = u32(sample_y) * params.width + u32(sample_x);
                 let food_value = food_buffer[food_idx];
                 sum += food_value * params.food_weight;
             } else {
                 let food_value = textureLoad(food_map, vec2<i32>(sample_x, sample_y), 0).r;
-                sum += food_value * params.food_weight;
+                if (food_value < 0.0) {
+                    sum -= 5.0;
+                } else {
+                    sum += food_value * params.food_weight;
+                }
             }
         }
     }
@@ -113,6 +118,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let random2 = hash(random_seed);
         new_pos = clamp(new_pos, vec2<f32>(0.0), vec2<f32>(w - 1.0, h - 1.0));
         agent.angle = scale_to_01(random2) * TAU;
+    } else if (params.competing_mode == 0u) {
+        // Bounce off impassable water barriers (negative food_map pixels)
+        let target_coord = vec2<i32>(i32(new_pos.x), i32(new_pos.y));
+        if (textureLoad(food_map, target_coord, 0).r < 0.0) {
+            let random2 = hash(random_seed);
+            new_pos = agent.position;
+            agent.angle = scale_to_01(random2) * TAU;
+        }
     }
     agent.position = new_pos;
 

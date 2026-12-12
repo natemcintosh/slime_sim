@@ -24,10 +24,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let coord = vec2<i32>(i32(id.x), i32(id.y));
     let trail = textureLoad(trail_map, coord, 0);
 
-    // Food visualization: background layer in the colour chosen on the CPU
+    // Food visualization: background layer in the colour chosen on the CPU.
+    // Negative food_map values denote Lake Michigan / water barriers.
     var food_value = textureLoad(food_map, coord, 0).r;
     if (colour_params.competing_mode != 0u) {
         food_value = food_buffer[id.y * colour_params.width + id.x];
+    } else if (food_value < 0.0) {
+        textureStore(colour_map, coord, vec4<f32>(0.04, 0.11, 0.22, 1.0));
+        return;
     }
     let food_colour = colour_params.food_colour.rgb * food_value;
 

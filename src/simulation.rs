@@ -1,6 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+use crate::chicago::{self, ChicagoScale};
 use crate::ui::{SpawnMode, UiState};
 
 // ---- GPU-side structs (must match WGSL) ----
@@ -187,6 +188,7 @@ impl Simulation {
             ui.spawn_mode,
             ui.initial_energy,
             ui.competing_mode,
+            ui.chicago_scale,
         );
 
         let agent_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -343,6 +345,8 @@ impl Simulation {
                 uniform_entry(0),
                 texture_entry(1),
                 storage_texture_entry(2, wgpu::TextureFormat::Rgba16Float),
+                // food_map texture (used to mask water barriers)
+                texture_entry(3),
             ],
         });
 
@@ -486,8 +490,13 @@ impl Simulation {
             &population_buffer,
         );
 
-        let diffuse_bind_groups =
-            create_diffuse_bind_groups(device, &diffuse_bgl, &params_buffer, &trail_views);
+        let diffuse_bind_groups = create_diffuse_bind_groups(
+            device,
+            &diffuse_bgl,
+            &params_buffer,
+            &trail_views,
+            &food_view,
+        );
 
         let colour_bind_groups = create_colour_bind_groups(
             device,
@@ -741,6 +750,7 @@ impl Simulation {
             ui.spawn_mode,
             ui.initial_energy,
             ui.competing_mode,
+            ui.chicago_scale,
         );
         let agent_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("agent_buffer"),
@@ -788,7 +798,7 @@ const TERRITORY_RADIUS: f32 = 0.25;
 /// Competing mode: an agent starts alive if its hash is below this (about 10% of the pool).
 const COMPETING_START_ALIVE: u32 = u32::MAX / 10;
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
 fn create_agents(
     num: u32,
     num_species: u32,
@@ -797,10 +807,13 @@ fn create_agents(
     mode: SpawnMode,
     initial_energy: f32,
     competing: bool,
+    chicago_scale: ChicagoScale,
 ) -> Vec<Agent> {
     let cx = width as f32 / 2.0;
     let cy = height as f32 / 2.0;
     let radius = cx.min(cy) * 0.4;
+    let (loop_x, loop_y) = chicago::loop_pixel(width, height, chicago_scale);
+    let hub_radius = (cx.min(cy) * 0.015).clamp(2.0, 8.0);
 
     (0..num)
         .map(|i| {
@@ -867,20 +880,36 @@ fn create_agents(
                         _padding: 0,
                     }
                 }
+                SpawnMode::ChicagoHub => {
+                    // Tight inoculation at the Chicago Loop hub, expanding outward like Tero et al.
+                    let angle = r1 * std::f32::consts::TAU;
+                    let r = r2.sqrt() * hub_radius;
+                    let px = (loop_x + angle.cos() * r).clamp(0.0, (width as f32 - 1.0).max(0.0));
+                    let py = (loop_y + angle.sin() * r).clamp(0.0, (height as f32 - 1.0).max(0.0));
+                    Agent {
+                        position: [px, py],
+                        angle: heading,
+                        species_index,
+                        energy,
+                        _padding: 0,
+                    }
+                }
             }
         })
         .collect()
 }
 
-/// Colour drawn where food is 1.0: bright green in competing mode, where food is the
-/// thing being fought over, and a faint warm tint in classic mode.
+/// Colour drawn where food is 1.0: bright green in competing mode, warm amber-gold
+/// in Chicago Rail mode, and a faint warm tint in classic mode.
 fn food_colour(ui: &UiState) -> [f32; 4] {
     // Classic food has no effect at weight 0, so don't draw it either
-    if !ui.show_food || !(ui.competing_mode || ui.food_weight > 0.0) {
+    if !ui.show_food || !(ui.competing_mode || ui.chicago_mode || ui.food_weight > 0.0) {
         return [0.0; 4];
     }
     let base = if ui.competing_mode {
         [0.2, 1.0, 0.3]
+    } else if ui.chicago_mode {
+        [0.95, 0.72, 0.25]
     } else {
         [0.15, 0.12, 0.08]
     };
@@ -1103,6 +1132,7 @@ fn create_diffuse_bind_groups(
     layout: &wgpu::BindGroupLayout,
     params: &wgpu::Buffer,
     trail_views: &[wgpu::TextureView; 2],
+    food_view: &wgpu::TextureView,
 ) -> [wgpu::BindGroup; 2] {
     // Group i: read trail i, write the other
     std::array::from_fn(|i| {
@@ -1121,6 +1151,10 @@ fn create_diffuse_bind_groups(
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&trail_views[1 - i]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(food_view),
                 },
             ],
         })
@@ -1277,14 +1311,33 @@ mod tests {
     #[case(SpawnMode::RandomFill)]
     #[case(SpawnMode::InwardCircle)]
     #[case(SpawnMode::Territories)]
+    #[case(SpawnMode::ChicagoHub)]
     fn create_agents_is_deterministic_and_cycles_species(#[case] mode: SpawnMode) {
         let num_agents = 512;
         let num_species = 3;
         let width = 640;
         let height = 480;
 
-        let first = create_agents(num_agents, num_species, width, height, mode, 1.0, false);
-        let second = create_agents(num_agents, num_species, width, height, mode, 1.0, false);
+        let first = create_agents(
+            num_agents,
+            num_species,
+            width,
+            height,
+            mode,
+            1.0,
+            false,
+            ChicagoScale::Chicagoland,
+        );
+        let second = create_agents(
+            num_agents,
+            num_species,
+            width,
+            height,
+            mode,
+            1.0,
+            false,
+            ChicagoScale::Chicagoland,
+        );
 
         assert_eq!(first.len(), num_agents as usize);
         assert_eq!(second.len(), num_agents as usize);
@@ -1298,7 +1351,16 @@ mod tests {
 
     #[test]
     fn create_agents_competing_starts_about_a_tenth_alive_per_species() {
-        let agents = create_agents(20_000, 2, 640, 480, SpawnMode::Territories, 1.5, true);
+        let agents = create_agents(
+            20_000,
+            2,
+            640,
+            480,
+            SpawnMode::Territories,
+            1.5,
+            true,
+            ChicagoScale::Chicagoland,
+        );
         for species in 0..2 {
             let alive = agents
                 .iter()
@@ -1317,7 +1379,16 @@ mod tests {
     fn create_agents_random_fill_stays_within_bounds() {
         let width = 320;
         let height = 200;
-        let agents = create_agents(1000, 4, width, height, SpawnMode::RandomFill, 1.0, false);
+        let agents = create_agents(
+            1000,
+            4,
+            width,
+            height,
+            SpawnMode::RandomFill,
+            1.0,
+            false,
+            ChicagoScale::Chicagoland,
+        );
 
         for agent in agents {
             assert!(agent.position[0] >= 0.0 && agent.position[0] <= width as f32);
@@ -1334,7 +1405,16 @@ mod tests {
         let cx = width as f32 / 2.0;
         let cy = height as f32 / 2.0;
         let radius = cx.min(cy) * 0.4;
-        let agents = create_agents(1000, 4, width, height, mode, 1.0, false);
+        let agents = create_agents(
+            1000,
+            4,
+            width,
+            height,
+            mode,
+            1.0,
+            false,
+            ChicagoScale::Chicagoland,
+        );
 
         for agent in agents {
             let dx = agent.position[0] - cx;
@@ -1358,6 +1438,7 @@ mod tests {
             SpawnMode::Territories,
             1.0,
             false,
+            ChicagoScale::Chicagoland,
         );
 
         for a in &agents {
@@ -1397,7 +1478,16 @@ mod tests {
     #[test]
     fn random_fill_heading_is_independent_of_x_position() {
         let width = 640;
-        let agents = create_agents(1000, 1, width, 480, SpawnMode::RandomFill, 1.0, false);
+        let agents = create_agents(
+            1000,
+            1,
+            width,
+            480,
+            SpawnMode::RandomFill,
+            1.0,
+            false,
+            ChicagoScale::Chicagoland,
+        );
         let correlated = agents
             .iter()
             .filter(|a| {
@@ -1412,7 +1502,16 @@ mod tests {
     fn centre_circle_heading_is_independent_of_polar_angle() {
         let (width, height) = (600, 600);
         let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0);
-        let agents = create_agents(1000, 1, width, height, SpawnMode::CentreCircle, 1.0, false);
+        let agents = create_agents(
+            1000,
+            1,
+            width,
+            height,
+            SpawnMode::CentreCircle,
+            1.0,
+            false,
+            ChicagoScale::Chicagoland,
+        );
         let outward = agents
             .iter()
             .filter(|a| {
@@ -1429,7 +1528,16 @@ mod tests {
         let height = 600;
         let cx = width as f32 / 2.0;
         let cy = height as f32 / 2.0;
-        let agents = create_agents(1000, 2, width, height, SpawnMode::InwardCircle, 1.0, false);
+        let agents = create_agents(
+            1000,
+            2,
+            width,
+            height,
+            SpawnMode::InwardCircle,
+            1.0,
+            false,
+            ChicagoScale::Chicagoland,
+        );
 
         for agent in agents {
             let to_center_x = cx - agent.position[0];
