@@ -1,2 +1,5 @@
 /target
-/configs/
+/configs/*
+!/configs/border-warfare.xml
+!/configs/predator-and-prey.xml
+!/configs/four-kingdoms-siege.xml
