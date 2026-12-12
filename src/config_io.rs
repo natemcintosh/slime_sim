@@ -62,6 +62,12 @@ struct SimulationConfig {
     food_clump_lifetime: f32,
     #[serde(default = "default_reproduction_threshold")]
     reproduction_threshold: f32,
+    #[serde(default)]
+    trail_toxicity: f32,
+    #[serde(default)]
+    trail_overwrite: f32,
+    #[serde(default)]
+    corpse_food: f32,
 }
 
 fn default_food_num_clumps() -> u32 {
@@ -103,6 +109,9 @@ fn default_food_clump_lifetime() -> f32 {
 fn default_reproduction_threshold() -> f32 {
     2.0
 }
+fn default_enemy_weight() -> f32 {
+    -1.0
+}
 
 #[derive(Serialize, Deserialize)]
 struct SpeciesConfig {
@@ -111,6 +120,8 @@ struct SpeciesConfig {
     sensor_angle_deg: f32,
     sensor_offset: f32,
     sensor_size: i32,
+    #[serde(default = "default_enemy_weight")]
+    enemy_weight: f32,
     colour: ColourConfig,
 }
 
@@ -158,6 +169,7 @@ fn build_config(title: &str, notes: &str, ui: &UiState, timestamp: u64) -> Confi
             sensor_angle_deg: s.sensor_angle_deg,
             sensor_offset: s.sensor_offset,
             sensor_size: s.sensor_size,
+            enemy_weight: s.enemy_weight,
             colour: ColourConfig {
                 r: s.colour[0],
                 g: s.colour[1],
@@ -197,6 +209,9 @@ fn build_config(title: &str, notes: &str, ui: &UiState, timestamp: u64) -> Confi
             food_regen_rate: ui.food_regen_rate,
             food_clump_lifetime: ui.food_clump_lifetime,
             reproduction_threshold: ui.reproduction_threshold,
+            trail_toxicity: ui.trail_toxicity,
+            trail_overwrite: ui.trail_overwrite,
+            corpse_food: ui.corpse_food,
         },
     }
 }
@@ -289,6 +304,9 @@ pub fn load_ui_state_from_xml(path: &Path) -> Result<UiState, String> {
     ui.food_regen_rate = sim.food_regen_rate;
     ui.food_clump_lifetime = sim.food_clump_lifetime;
     ui.reproduction_threshold = sim.reproduction_threshold;
+    ui.trail_toxicity = sim.trail_toxicity;
+    ui.trail_overwrite = sim.trail_overwrite;
+    ui.corpse_food = sim.corpse_food;
 
     for (i, sc) in sim.species_list.iter().enumerate().take(4) {
         ui.species[i] = SpeciesUi {
@@ -297,6 +315,7 @@ pub fn load_ui_state_from_xml(path: &Path) -> Result<UiState, String> {
             sensor_angle_deg: sc.sensor_angle_deg,
             sensor_offset: sc.sensor_offset,
             sensor_size: sc.sensor_size,
+            enemy_weight: sc.enemy_weight,
             colour: [sc.colour.r, sc.colour.g, sc.colour.b],
         };
     }
@@ -497,6 +516,35 @@ mod tests {
         assert_eq!(loaded.food_seed, 42);
         assert!((loaded.food_viz_weight - 0.3).abs() < 0.01);
         assert!(loaded.show_food);
+        // Combat fields should default to disabled / classic repulsion for older configs
+        assert!((loaded.trail_toxicity - 0.0).abs() < 1e-6);
+        assert!((loaded.trail_overwrite - 0.0).abs() < 1e-6);
+        assert!((loaded.corpse_food - 0.0).abs() < 1e-6);
+        assert!((loaded.species[0].enemy_weight - (-1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn round_trip_preserves_combat_params() {
+        let mut ui = UiState {
+            num_species: 2,
+            competing_mode: true,
+            trail_toxicity: 1.75,
+            trail_overwrite: 1.25,
+            corpse_food: 0.35,
+            ..UiState::default()
+        };
+        ui.species[0].enemy_weight = -3.5;
+        ui.species[1].enemy_weight = 1.2;
+
+        let path = save_ui_state_to_xml(&ui, "combat-round-trip", "").unwrap();
+        let loaded = load_ui_state_from_xml(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert!((loaded.trail_toxicity - 1.75).abs() < 0.01);
+        assert!((loaded.trail_overwrite - 1.25).abs() < 0.01);
+        assert!((loaded.corpse_food - 0.35).abs() < 0.01);
+        assert!((loaded.species[0].enemy_weight - (-3.5)).abs() < 0.01);
+        assert!((loaded.species[1].enemy_weight - 1.2).abs() < 0.01);
     }
 
     #[test]
@@ -595,5 +643,20 @@ mod tests {
     #[test]
     fn list_config_files_does_not_panic() {
         let _ = list_config_files();
+    }
+
+    #[test]
+    fn all_bundled_configs_load_cleanly() {
+        for entry in list_config_files() {
+            // Skip temporary test files created concurrently by other unit tests
+            if entry.display_name.starts_with("__test_")
+                || entry.display_name.contains("round-trip")
+            {
+                continue;
+            }
+            load_ui_state_from_xml(&entry.path).unwrap_or_else(|err| {
+                panic!("Failed to load {}: {err}", entry.path.display());
+            });
+        }
     }
 }

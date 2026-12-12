@@ -29,10 +29,10 @@ fn sense(agent: Agent, spec: SpeciesSettings, sensor_angle_offset: f32) -> f32 {
 
     var sum: f32 = 0.0;
     let sense_weight = vec4<f32>(
-        select(-1.0, 1.0, agent.species_index == 0u),
-        select(-1.0, 1.0, agent.species_index == 1u),
-        select(-1.0, 1.0, agent.species_index == 2u),
-        select(-1.0, 1.0, agent.species_index == 3u),
+        select(spec.enemy_weight, 1.0, agent.species_index == 0u),
+        select(spec.enemy_weight, 1.0, agent.species_index == 1u),
+        select(spec.enemy_weight, 1.0, agent.species_index == 2u),
+        select(spec.enemy_weight, 1.0, agent.species_index == 3u),
     );
 
     let half = spec.sensor_size / 2;
@@ -121,19 +121,32 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         agent.energy -= params.move_energy_cost * params.delta_time;
     }
 
-    // Deposit pheromone
+    // Deposit pheromone (and optionally scrub rival trails on this pixel)
     let coord = vec2<i32>(i32(agent.position.x), i32(agent.position.y));
     let old_trail = textureLoad(trail_read, coord, 0);
 
-    var deposit = vec4<f32>(0.0);
-    deposit[agent.species_index] = params.trail_weight * params.delta_time;
+    let own_mask = vec4<f32>(
+        select(0.0, 1.0, agent.species_index == 0u),
+        select(0.0, 1.0, agent.species_index == 1u),
+        select(0.0, 1.0, agent.species_index == 2u),
+        select(0.0, 1.0, agent.species_index == 3u),
+    );
+    let enemy_mask = vec4<f32>(1.0) - own_mask;
 
-    let new_trail = min(old_trail + deposit, vec4<f32>(1.0));
+    let deposit_amount = params.trail_weight * params.delta_time;
+    let trail_delta = own_mask * deposit_amount
+        - enemy_mask * (deposit_amount * params.trail_overwrite);
+
+    let new_trail = clamp(old_trail + trail_delta, vec4<f32>(0.0), vec4<f32>(1.0));
     textureStore(trail_write, coord, new_trail);
 
-    // Energy cost for trail deposition (competing mode)
+    // Energy cost, toxicity, feeding, death, and reproduction (competing mode)
     if (params.competing_mode != 0u) {
         agent.energy -= params.deposit_energy_cost * params.delta_time;
+
+        // Territorial toxicity: standing in rival pheromone drains energy
+        let enemy_trail = dot(old_trail, enemy_mask);
+        agent.energy -= enemy_trail * params.trail_toxicity * params.delta_time;
 
         // Eat food at current position
         let food_idx = u32(agent.position.y) * params.width + u32(agent.position.x);
@@ -142,9 +155,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         food_buffer[food_idx] = current_food - eat_amount;
         agent.energy += eat_amount * params.energy_per_food;
 
-        // Death check
+        // Death check (optionally drop corpse food to fuel the victor)
         if (agent.energy <= 0.0) {
             agent.energy = 0.0;
+            if (params.corpse_food > 0.0) {
+                food_buffer[food_idx] = min(food_buffer[food_idx] + params.corpse_food, 1.0);
+            }
         }
 
         // Reproduction

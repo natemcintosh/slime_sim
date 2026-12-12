@@ -22,9 +22,9 @@ struct SimParams {
     food_num_clumps: u32,
     food_clump_radius: f32,
     frame: u32,
-    _pad1: u32,
-    _pad2: u32,
-    _pad3: u32,
+    trail_toxicity: f32,
+    trail_overwrite: f32,
+    corpse_food: f32,
 }
 
 struct SpeciesSettings {
@@ -33,7 +33,7 @@ struct SpeciesSettings {
     sensor_angle_spacing: f32,
     sensor_offset_dst: f32,
     sensor_size: i32,
-    _pad0: u32,
+    enemy_weight: f32,
     _pad1: u32,
     _pad2: u32,
     colour: vec4<f32>,

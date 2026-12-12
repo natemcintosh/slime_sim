@@ -40,7 +40,9 @@ pub struct SimParams {
     pub food_clump_radius: f32,
     /// RNG seed for `update.wgsl`; counts frames (params are written once per frame).
     pub frame: u32,
-    pub _pad: [u32; 3],
+    pub trail_toxicity: f32,
+    pub trail_overwrite: f32,
+    pub corpse_food: f32,
 }
 
 #[repr(C)]
@@ -51,7 +53,8 @@ pub struct SpeciesSettings {
     pub sensor_angle_spacing: f32,
     pub sensor_offset_dst: f32,
     pub sensor_size: i32,
-    pub _pad: [u32; 3],
+    pub enemy_weight: f32,
+    pub _pad: [u32; 2],
     pub colour: [f32; 4],
 }
 
@@ -89,7 +92,13 @@ impl SimParams {
             food_num_clumps: ui.food_num_clumps,
             food_clump_radius: ui.food_clump_radius,
             frame,
-            _pad: [0; 3],
+            trail_toxicity: ui.trail_toxicity,
+            trail_overwrite: if ui.competing_mode {
+                ui.trail_overwrite
+            } else {
+                0.0
+            },
+            corpse_food: ui.corpse_food,
         }
     }
 }
@@ -895,7 +904,8 @@ fn build_species_data(ui: &UiState) -> Vec<SpeciesSettings> {
                 sensor_angle_spacing: s.sensor_angle_deg.to_radians(),
                 sensor_offset_dst: s.sensor_offset,
                 sensor_size: s.sensor_size,
-                _pad: [0; 3],
+                enemy_weight: s.enemy_weight,
+                _pad: [0; 2],
                 colour: [s.colour[0], s.colour[1], s.colour[2], 1.0],
             }
         })

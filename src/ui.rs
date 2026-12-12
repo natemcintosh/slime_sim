@@ -158,6 +158,7 @@ pub struct SpeciesUi {
     pub sensor_angle_deg: f32,
     pub sensor_offset: f32,
     pub sensor_size: i32,
+    pub enemy_weight: f32,
     pub colour: [f32; 3],
 }
 
@@ -202,6 +203,9 @@ pub struct UiState {
     pub food_regen_rate: f32,
     pub food_clump_lifetime: f32,
     pub reproduction_threshold: f32,
+    pub trail_toxicity: f32,
+    pub trail_overwrite: f32,
+    pub corpse_food: f32,
     pub population_counts: [u32; 4],
     /// Past `population_counts`, oldest first, for the population graph.
     pub population_history: VecDeque<[u32; 4]>,
@@ -219,6 +223,7 @@ impl Default for UiState {
                     sensor_angle_deg: 30.0,
                     sensor_offset: 35.0,
                     sensor_size: 1,
+                    enemy_weight: -1.0,
                     colour: [1.0, 1.0, 1.0],
                 },
                 SpeciesUi {
@@ -227,6 +232,7 @@ impl Default for UiState {
                     sensor_angle_deg: 30.0,
                     sensor_offset: 35.0,
                     sensor_size: 1,
+                    enemy_weight: -1.0,
                     colour: [0.306, 0.475, 0.655],
                 },
                 SpeciesUi {
@@ -235,6 +241,7 @@ impl Default for UiState {
                     sensor_angle_deg: 30.0,
                     sensor_offset: 35.0,
                     sensor_size: 1,
+                    enemy_weight: -1.0,
                     colour: [0.949, 0.557, 0.169],
                 },
                 SpeciesUi {
@@ -243,6 +250,7 @@ impl Default for UiState {
                     sensor_angle_deg: 30.0,
                     sensor_offset: 35.0,
                     sensor_size: 1,
+                    enemy_weight: -1.0,
                     colour: [0.882, 0.341, 0.349],
                 },
             ],
@@ -281,6 +289,9 @@ impl Default for UiState {
             food_regen_rate: 0.35,
             food_clump_lifetime: 30.0,
             reproduction_threshold: 2.0,
+            trail_toxicity: 0.4,
+            trail_overwrite: 0.5,
+            corpse_food: 0.1,
             population_counts: [0; 4],
             population_history: VecDeque::new(),
             population_sample_timer: 0.0,
@@ -469,6 +480,7 @@ pub fn draw_ui(ctx: &Context, state: &mut UiState) {
                             .text("Sensor Distance"),
                     );
                     ui.add(egui::Slider::new(&mut s.sensor_size, 1..=5).text("Sensor Size"));
+                    ui.add(egui::Slider::new(&mut s.enemy_weight, -5.0..=2.0).text("Enemy Sense"));
                     ui.color_edit_button_rgb(&mut s.colour);
                 }
 
@@ -572,6 +584,18 @@ pub fn draw_ui(ctx: &Context, state: &mut UiState) {
                             ui.add(
                                 egui::Slider::new(&mut state.reproduction_threshold, 0.5..=10.0)
                                     .text("Reproduction Threshold"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut state.trail_toxicity, 0.0..=5.0)
+                                    .text("Trail Toxicity"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut state.trail_overwrite, 0.0..=3.0)
+                                    .text("Trail Overwrite"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut state.corpse_food, 0.0..=1.0)
+                                    .text("Corpse Food"),
                             );
 
                             ui.separator();
